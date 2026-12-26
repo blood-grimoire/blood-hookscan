@@ -1,0 +1,438 @@
+// Blood Hookscan — a read-only Xahau Hook observer written in
+// Blood, of the blood-grimoire house. One of the Ledger-writing
+// casts of Batch D: the stage-3 consumer of the blood-xrpl
+// protocol profiles.
+//
+// The law of this spell, stated in its own house: Hookscan reads
+// an account_objects response captured from the Xahau testnet
+// node and returns the Hooks installed on the account in a
+// normalized shape with provenance. The spell never signs. The
+// spell never submits. No code path in this spell builds a
+// transaction for submission, a signature, or a submission.
+//
+// Why the spell reads files, not the wire: the Xahau testnet node
+// speaks HTTPS only, and this house prohibits https (pkg/tls is
+// unaudited; the read-family siblings state the same rule). The
+// Blood side therefore works at the fixture tier: it renders
+// recorded node responses held in files, and the independent
+// Python cross-check (hookscan.py) performs the live reads
+// against https://xahau-test.net/ and compares, account for
+// account. The tier stands stated in spell.yaml, in the open.
+//
+// Usage:
+//   blood_hookscan scan <account-objects.json>
+//   blood_hookscan decode <sethook-blob.hex>
+//
+// Verdicts (scan):
+//   HOOKSCAN account=<a> entry=<index> hookhash=<H>
+//        params=<NAME=value;...|none> grants=<n>
+//        prev_txn=<id> prev_ledger=<n>   (one per Hook entry)
+//   HOOKSCAN_TOTAL account=<a> hooks=<n>
+//   WITNESS node=https://xahau-test.net/ ledger_index=<n>
+//        validated=<b>
+//   HOOKSCAN_ERROR error=<node error|bad_response|too_large>
+//        exit 1 (too_large exits 2)
+//
+// Verdicts (decode): the install side of the same Hooks, decoded
+// from the SetHook blob under the XAHAU profile of the shared
+// blood-xrpl package (xrpl.decode_blob_p). No codec copy lives
+// in this repo.
+//   HOOKSCAN_DECODE account=<a> hookhash=<H|none>
+//        createcode_bytes=<n> hookon=<hex|absent>
+//        namespace=<hex|absent> apiversion=<n|absent>
+//        params=<NAME=value;...|none> grants=<n>
+//   HOOKSCAN_ERROR error=refused|bad_hex   exit 1
+//
+// The Hook ledger entry itself carries no namespace and no
+// HookOn: those live on the install (SetHook) side and on the
+// HookDefinition entry. Scan renders what the entry carries and
+// says so; decode renders the install side. Neither mode invents
+// a field the source does not hold.
+//
+// Parameter names render as ASCII when every byte is printable
+// ASCII, and as hex:<hex> otherwise. Parameter values render as
+// the hex the ledger carries.
+//
+// Limits: one file per run; the input file is refused above
+// 1,048,576 bytes (the house response ceiling, applied to the
+// file this spell reads instead of a wire body). No network
+// capability is declared or used: Fs read of the named file and
+// Stdio only.
+
+namespace blood_hookscan
+
+// ---------------------------------------------------------------------
+// Hex helpers.
+// ---------------------------------------------------------------------
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    -1
+}
+
+pub fn hex_to_bytes(s: str) -> Option<Vec<u8>> {
+    let t = s.trim()
+    if t.len() % 2 != 0 { return Option<Vec<u8>>.None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let hi = hex_val(t.byte(i))
+        let lo = hex_val(t.byte(i + 1))
+        if hi < 0 || lo < 0 { return Option<Vec<u8>>.None }
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    Option<Vec<u8>>.Some(out)
+}
+
+pub fn bytes_to_hex(bytes: Vec<u8>) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push(digits[b / 16..b / 16 + 1])
+        out.push(digits[b % 16..b % 16 + 1])
+        i = i + 1
+    }
+    out
+}
+
+/// A parameter name renders as ASCII when every byte is
+/// printable, and as hex:<hex> otherwise.
+pub fn name_render(bytes: Vec<u8>) -> str {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] < 32 || bytes[i] > 126 { return "hex:${bytes_to_hex(bytes)}" }
+        i = i + 1
+    }
+    bytes.to_str() ?? "hex:${bytes_to_hex(bytes)}"
+}
+
+// ---------------------------------------------------------------------
+// The account_objects shape (scan mode).
+// ---------------------------------------------------------------------
+
+@derive(std.Json)
+struct HookParam {
+    HookParameterName: str,
+    HookParameterValue: Option<str>,
+}
+
+@derive(std.Json)
+struct HookParamWrap {
+    HookParameter: HookParam,
+}
+
+@derive(std.Json)
+struct HookGrant {
+    HookGrant: Option<GrantInner>,
+}
+
+@derive(std.Json)
+struct GrantInner {
+    Authorize: Option<str>,
+    Flags: Option<u64>,
+}
+
+@derive(std.Json)
+struct HookObj {
+    Flags: Option<u64>,
+    HookHash: Option<str>,
+    HookParameters: Option<Vec<HookParamWrap>>,
+    HookGrants: Option<Vec<HookGrant>>,
+}
+
+@derive(std.Json)
+struct HookWrap {
+    Hook: HookObj,
+}
+
+@derive(std.Json)
+struct LedgerObject {
+    Account: Option<str>,
+    Hooks: Option<Vec<HookWrap>>,
+    LedgerEntryType: str,
+    PreviousTxnID: Option<str>,
+    PreviousTxnLgrSeq: Option<u64>,
+    index: str,
+}
+
+@derive(std.Json)
+struct ScanResult {
+    account: Option<str>,
+    account_objects: Option<Vec<LedgerObject>>,
+    error: Option<str>,
+    ledger_index: Option<u64>,
+    validated: Option<bool>,
+}
+
+@derive(std.Json)
+struct ScanResponse {
+    result: ScanResult,
+}
+
+pub fn decode_scan(text: str) -> ScanResponse fails { std.json.Bad } {
+    std.json.decode<ScanResponse>(text.trim())?
+}
+
+pub fn params_render(params: Option<Vec<HookParamWrap>>) -> str {
+    match params {
+        Option.None => "none",
+        Option.Some(list) => {
+            if list.len() == 0 { return "none" }
+            let parts: Vec<str> = []
+            for w in list {
+                let name_bytes = hex_to_bytes(w.HookParameter.HookParameterName) ?? []
+                let value = w.HookParameter.HookParameterValue ?? ""
+                parts.push("${name_render(name_bytes)}=${value}")
+            }
+            join_parts(parts)
+        }
+    }
+}
+
+priv fn join_parts(parts: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 { out.push(";") }
+        out.push(parts[i])
+        i = i + 1
+    }
+    out
+}
+
+pub fn render_scan(resp: ScanResponse) -> (str, u8) {
+    let r = resp.result
+    match r.error {
+        Option.Some(e) => return ("HOOKSCAN_ERROR error=${e}\n", 1),
+        Option.None => {}
+    }
+    let objects = r.account_objects ?? []
+    let account = r.account ?? ""
+    let lines: Vec<str> = []
+    let total: u64 = 0
+    for obj in objects {
+        if obj.LedgerEntryType == "Hook" {
+            let hooks = obj.Hooks ?? []
+            for w in hooks {
+                let h = w.Hook
+                let hash = h.HookHash ?? "none"
+                let grants = (h.HookGrants ?? []).len()
+                let prev = obj.PreviousTxnID ?? "none"
+                let prev_seq = obj.PreviousTxnLgrSeq ?? 0
+                lines.push("HOOKSCAN account=${account} entry=${obj.index} hookhash=${hash} params=${params_render(h.HookParameters)} grants=${grants} prev_txn=${prev} prev_ledger=${prev_seq}")
+                total = total + 1
+            }
+        }
+    }
+    lines.push("HOOKSCAN_TOTAL account=${account} hooks=${total}")
+    let ledger = r.ledger_index ?? 0
+    let validated = r.validated ?? false
+    lines.push("WITNESS node=https://xahau-test.net/ ledger_index=${ledger} validated=${validated}")
+    (join_lines(lines), 0)
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for l in lines {
+        out.push(l)
+        out.push("\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// The SetHook decode (decode mode), through the shared package.
+// ---------------------------------------------------------------------
+
+priv fn xfield(fields: Vec<xrpl.Field>, name: str) -> Option<xrpl.Field> {
+    xrpl.find_field(fields, xrpl.field_type_of_xahau(name), xrpl.field_code_of_xahau(name))
+}
+
+pub fn render_decode(fields: Vec<xrpl.Field>) -> (str, u8) {
+    let account = match xfield(fields, "Account") {
+        Option.Some(f) => xrpl.field_account(f) ?? "none",
+        Option.None => "none",
+    }
+    let lines: Vec<str> = []
+    match xfield(fields, "Hooks") {
+        Option.None => {
+            lines.push("HOOKSCAN_DECODE account=${account} hooks=0")
+        }
+        Option.Some(hooks_field) => {
+            for hook_obj in hooks_field.children {
+                lines.push(render_one_hook(account, hook_obj.children))
+            }
+        }
+    }
+    if lines.len() == 0 {
+        lines.push("HOOKSCAN_DECODE account=${account} hooks=0")
+    }
+    (join_lines(lines), 0)
+}
+
+priv fn render_one_hook(account: str, fields: Vec<xrpl.Field>) -> str {
+    let hash = match xfield(fields, "HookHash") {
+        Option.Some(f) => bytes_to_hex(f.raw),
+        Option.None => "none",
+    }
+    let createcode_bytes = match xfield(fields, "CreateCode") {
+        Option.Some(f) => f.raw.len(),
+        Option.None => 0,
+    }
+    let hookon = match xfield(fields, "HookOn") {
+        Option.Some(f) => bytes_to_hex(f.raw),
+        Option.None => "absent",
+    }
+    let ns = match xfield(fields, "HookNamespace") {
+        Option.Some(f) => bytes_to_hex(f.raw),
+        Option.None => "absent",
+    }
+    let apiversion = match xfield(fields, "HookApiVersion") {
+        Option.Some(f) => match xrpl.field_u16(f) {
+            Option.Some(v) => "${v}",
+            Option.None => "absent",
+        },
+        Option.None => "absent",
+    }
+    let params = render_params_blob(fields)
+    let grants = match xfield(fields, "HookGrants") {
+        Option.Some(f) => count_array_entries(f),
+        Option.None => 0,
+    }
+    "HOOKSCAN_DECODE account=${account} hookhash=${hash} createcode_bytes=${createcode_bytes} hookon=${hookon} namespace=${ns} apiversion=${apiversion} params=${params} grants=${grants}"
+}
+
+priv fn count_array_entries(f: xrpl.Field) -> u64 {
+    f.children.len()
+}
+
+priv fn render_params_blob(fields: Vec<xrpl.Field>) -> str {
+    match xfield(fields, "HookParameters") {
+        Option.None => "none",
+        Option.Some(arr) => {
+            let parts: Vec<str> = []
+            for obj in arr.children {
+                let name = match xfield(obj.children, "HookParameterName") {
+                    Option.Some(f) => name_render(f.raw),
+                    Option.None => "hex:",
+                }
+                let value = match xfield(obj.children, "HookParameterValue") {
+                    Option.Some(f) => bytes_to_hex(f.raw),
+                    Option.None => "",
+                }
+                parts.push("${name}=${value}")
+            }
+            if parts.len() == 0 { return "none" }
+            join_parts(parts)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Main.
+// ---------------------------------------------------------------------
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("HOOKSCAN_ERROR usage\n")?
+            2
+        } else {
+            let mode = args[0]
+            let path = args[1]
+            let text = std.sys.Fs.read_text(path)?
+            if text.len() > 1_048_576 {
+                std.sys.Stdio.write_out("HOOKSCAN_ERROR error=too_large\n")?
+                2
+            } else if mode == "scan" {
+                let decoded: Option<ScanResponse> = try {
+                    .Some(decode_scan(text)?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match decoded {
+                    Option.None => {
+                        std.sys.Stdio.write_out("HOOKSCAN_ERROR error=bad_response\n")?
+                        1
+                    }
+                    Option.Some(resp) => {
+                        let (out, code) = render_scan(resp)
+                        std.sys.Stdio.write_out(out)?
+                        code
+                    }
+                }
+            } else if mode == "decode" {
+                match hex_to_bytes(text) {
+                    Option.None => {
+                        std.sys.Stdio.write_out("HOOKSCAN_ERROR error=bad_hex\n")?
+                        1
+                    }
+                    Option.Some(bytes) => {
+                        match xrpl.decode_blob_p(xrpl.Profile.Xahau, bytes) {
+                            Option.None => {
+                                std.sys.Stdio.write_out("HOOKSCAN_ERROR error=refused\n")?
+                                1
+                            }
+                            Option.Some(fields) => {
+                                let (out, code) = render_decode(fields)
+                                std.sys.Stdio.write_out(out)?
+                                code
+                            }
+                        }
+                    }
+                }
+            } else {
+                std.sys.Stdio.write_out("HOOKSCAN_ERROR usage\n")?
+                2
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------
+
+test "the ribcage capture renders its normalized block" {
+    let text = "{\"result\":{\"account\":\"rLDg9iqtNWSMhZJEr89TWLKsesKP5bTNqj\",\"account_objects\":[{\"Account\":\"rLDg9iqtNWSMhZJEr89TWLKsesKP5bTNqj\",\"Flags\":0,\"Hooks\":[{\"Hook\":{\"Flags\":0,\"HookHash\":\"AE6321FD0FA9E514468B1659657C2849066AA7A24B2C6E35C3E02D98B91B4248\",\"HookParameters\":[{\"HookParameter\":{\"HookParameterName\":\"4B494C4C\",\"HookParameterValue\":\"01\"}}]}}],\"LedgerEntryType\":\"Hook\",\"OwnerNode\":\"0\",\"PreviousTxnID\":\"C0F77E7D71CFACE6DB7381E43BEA4AF483EFAB132C2524D9CBA06B82A0796F3F\",\"PreviousTxnLgrSeq\":15237869,\"index\":\"C1065C2A9AC8B951ABC1BBBDE9B0536DFDAE5B88690CB44507E6EFE60785F0BE\"}],\"ledger_index\":15247635,\"status\":\"success\",\"validated\":true}}"
+    let resp = decode_scan(text)?
+    let (out, code) = render_scan(resp)
+    assert code == 0
+    assert out == "HOOKSCAN account=rLDg9iqtNWSMhZJEr89TWLKsesKP5bTNqj entry=C1065C2A9AC8B951ABC1BBBDE9B0536DFDAE5B88690CB44507E6EFE60785F0BE hookhash=AE6321FD0FA9E514468B1659657C2849066AA7A24B2C6E35C3E02D98B91B4248 params=KILL=01 grants=0 prev_txn=C0F77E7D71CFACE6DB7381E43BEA4AF483EFAB132C2524D9CBA06B82A0796F3F prev_ledger=15237869\nHOOKSCAN_TOTAL account=rLDg9iqtNWSMhZJEr89TWLKsesKP5bTNqj hooks=1\nWITNESS node=https://xahau-test.net/ ledger_index=15247635 validated=true\n"
+}
+
+test "an account with no Hook entry renders a zero total" {
+    let text = "{\"result\":{\"account\":\"rNoHook\",\"account_objects\":[],\"ledger_index\":100,\"validated\":true}}"
+    let resp = decode_scan(text)?
+    let (out, code) = render_scan(resp)
+    assert code == 0
+    assert out == "HOOKSCAN_TOTAL account=rNoHook hooks=0\nWITNESS node=https://xahau-test.net/ ledger_index=100 validated=true\n"
+}
+
+test "a node error renders in the node's own word" {
+    let text = "{\"result\":{\"account\":\"rX\",\"error\":\"actNotFound\",\"ledger_index\":100,\"validated\":true}}"
+    let resp = decode_scan(text)?
+    let (out, code) = render_scan(resp)
+    assert code == 1
+    assert out == "HOOKSCAN_ERROR error=actNotFound\n"
+}
+
+test "parameter names render ascii or hex by printability" {
+    assert name_render(hex_to_bytes("4B494C4C") ?? []) == "KILL"
+    assert name_render(hex_to_bytes("00FF") ?? []) == "hex:00FF"
+    assert bytes_to_hex(hex_to_bytes("0deb") ?? []) == "0DEB"
+}
+
+test "a SetHook type code refuses under the XRPL profile and admits under Xahau" {
+    // UInt16 field (type 1, code 2) carrying value 22 (SetHook),
+    // then nothing else: profile admission is the judgement here.
+    let blob: Vec<u8> = [0x12, 0x00, 0x16]
+    assert xrpl.decode_blob_p(xrpl.Profile.XRPL, blob) is .None
+    assert xrpl.decode_blob_p(xrpl.Profile.Xahau, blob) is .Some(_)
+}

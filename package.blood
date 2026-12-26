@@ -1,0 +1,8 @@
+Package {
+    name: "blood-hookscan"
+    version: "0.1.0"
+    entry: "blood_hookscan.main"
+    deps: [
+        Dep { name: "xrpl", source: .Path { path: "../blood-xrpl" }, caps: [] }
+    ]
+}

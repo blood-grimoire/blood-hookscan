@@ -1,0 +1,36 @@
+name: blood-hookscan
+version: 0.1.0
+status: cast
+purpose: Inspect the Hooks installed on a Xahau account and return them in a normalized shape with provenance — scan mode over recorded account_objects responses, decode mode over SetHook blobs under the XAHAU profile of the shared blood-xrpl package.
+stance: open-local
+capabilities:
+  - xrpl (shared blood-xrpl package, declared caps [])
+  - std.sys.Fs
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: the shared xrpl package with caps [], plus this spell's own Fs read of the one named input file and Stdio; no network capability is declared
+  enforced: the input file is refused above 1,048,576 bytes before any decoding; malformed JSON earns bad_response and no partial render; a blob the named Xahau profile refuses earns refused; the spell's code expresses no transaction-building, signature, or submission path
+prohibited:
+  - signing
+  - transaction_submission
+  - https (pkg/tls is unaudited; the Xahau node is HTTPS-only, so the Blood side reads recorded responses and the cross-check performs the live reads)
+  - retries
+deterministic: true
+inputs:
+  argv: "scan <account-objects.json> | decode <sethook-blob.hex>"
+outputs:
+  stdout: HOOKSCAN / HOOKSCAN_TOTAL / WITNESS lines (scan), HOOKSCAN_DECODE lines (decode), or a HOOKSCAN_ERROR line
+  exit_code: 0 on a rendered result, 1 on a node error, bad response, bad hex, or profile refusal, 2 on too_large or usage
+limits:
+  input_bytes: 1048576, enforced before decoding
+  requests_per_run: 0 (the Blood side makes no network requests; live reads belong to the cross-check)
+verification:
+  unit_tests: { required: true, result: "pass, 5 of 5 (the ribcage capture renders its normalized block, a no-Hook account renders a zero total, a node error renders verbatim, parameter names render ascii-or-hex, and a SetHook type code refuses under the XRPL profile while admitting under Xahau)" }
+  negative_tests: { required: true, result: "pass, 4 refusal cases in the cross-check (bad JSON, bad hex, usage, oversize input) plus the XRPL-profile refusal unit test" }
+  property_tests: { required: true, result: "pass, the cross-check's Python render agrees with the Blood render on every recorded fixture and on every live capture" }
+  independent_implementation: { required: true, result: "pass, hookscan.py agrees on 23 of 23 cases: 6 fixture scans, 7 SetHook decodes against xahau-py, 4 refusals, and 6 live account reads compared account for account" }
+  independent_review: { required: true, result: pending }
+proof_tier: fixture (Blood side renders recorded node responses; live reads performed by the Python cross-check against https://xahau-test.net/)
+communion:
+  speaks_to: [COM-03, COM-06, COM-07, COM-11]
+  gates_passed: none — the COM battery stands 0/12
